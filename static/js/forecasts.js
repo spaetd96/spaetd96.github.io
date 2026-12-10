@@ -163,6 +163,10 @@ const HIST_PARAMS = 'TL,RF,P,FF,RR';
 
 const MS_TO_KT = 1.94384;
 
+// Open-Meteo gives snowfall in cm of fresh snow, derived as 0.7 × the water
+// equivalent in mm; converting back makes it comparable with C-LAEF (mm w.e.)
+const OM_SNOW_MM_PER_CM = 10 / 7;
+
 const WIND_UNITS = {
   kmh: { label: 'km/h', factor: 3.6 },
   ms:  { label: 'm/s',  factor: 1 },
@@ -1043,11 +1047,16 @@ function percentile(sorted, p) {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
-/** Per-hour 10th/50th/90th percentile of one variable across the control and all members. */
-function memberPercentiles(hourly, variable) {
-  const series = Object.keys(hourly)
+/** Hourly series of one variable for the control and all members. */
+function memberSeries(hourly, variable) {
+  return Object.keys(hourly)
     .filter(k => k === variable || k.startsWith(`${variable}_member`))
     .map(k => hourly[k]);
+}
+
+/** Per-hour 10th/50th/90th percentile of one variable across the control and all members. */
+function memberPercentiles(hourly, variable, scale = 1) {
+  const series = memberSeries(hourly, variable);
   const out = { p10: [], p50: [], p90: [] };
   for (let i = 0; i < hourly.time.length; i++) {
     const vals = series.map(s => s[i]);
@@ -1057,9 +1066,40 @@ function memberPercentiles(hourly, variable) {
       continue;
     }
     vals.sort((a, b) => a - b);
-    out.p10.push(percentile(vals, 0.1));
-    out.p50.push(percentile(vals, 0.5));
-    out.p90.push(percentile(vals, 0.9));
+    out.p10.push(percentile(vals, 0.1) * scale);
+    out.p50.push(percentile(vals, 0.5) * scale);
+    out.p90.push(percentile(vals, 0.9) * scale);
+  }
+  return out;
+}
+
+/**
+ * 10th/50th/90th percentile of each member's running total, following `src`
+ * (per output step: the part and hour the value came from). Unlike summing
+ * hourly percentiles this is the real spread of the total. Where another part
+ * takes over (ICON-CH1 → CH2), its member totals continue from the previous
+ * part's percentiles, because members of different models don't correspond.
+ */
+function memberAccumulation(parts, src, variable, scale = 1) {
+  const out = { p10: [], p50: [], p90: [] };
+  const qs = { p10: 0.1, p50: 0.5, p90: 0.9 };
+  const last = q => (out[q].length ? out[q][out[q].length - 1] : 0);
+  let base = { p10: 0, p50: 0, p90: 0 };
+  let curPart = -1, members = [], sums = [];
+  for (const s of src) {
+    if (!s) {
+      for (const q in qs) out[q].push(last(q));
+      continue;
+    }
+    if (s.pi !== curPart) {
+      if (curPart >= 0) for (const q in qs) base[q] = last(q);
+      curPart = s.pi;
+      members = memberSeries(parts[s.pi].hourly, variable);
+      sums = members.map(() => 0);
+    }
+    members.forEach((m, j) => { sums[j] += Math.max(0, m[s.i]) * scale; });
+    const sorted = [...sums].sort((a, b) => a - b);
+    for (const q in qs) out[q].push(base[q] + percentile(sorted, qs[q]));
   }
   return out;
 }
@@ -1080,8 +1120,10 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
   const parts = jsons.map(json => {
     const h = json.hourly;
     const stats = {};
-    for (const [name, variable] of Object.entries(ENSEMBLE_VARS)) stats[name] = memberPercentiles(h, variable);
-    return { times: h.time.map(t => new Date(t + 'Z')), stats };
+    for (const [name, variable] of Object.entries(ENSEMBLE_VARS)) {
+      stats[name] = memberPercentiles(h, variable, name === 'snow' ? OM_SNOW_MM_PER_CM : 1);
+    }
+    return { times: h.time.map(t => new Date(t + 'Z')), stats, hourly: h };
   });
 
   // Each part is used while it has data; later parts fill in after the previous one ends
@@ -1089,6 +1131,8 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
   const endMs = startMs + cfg.hours * 3.6e6;
   const empty = () => ({ p10: [], p50: [], p90: [] });
   const out = { isEnsemble: true, times: [], refTime: null, temp: empty(), precip: empty(), snow: empty(), wind: empty(), gust: empty(), cloud: empty() };
+  const src = {};  // per variable and output step: { pi, i } of the part and hour used
+  for (const name of Object.keys(ENSEMBLE_VARS)) src[name] = [];
   let coveredUntil = startMs - 1;
   let transitionIndex = null;
   const used = [];
@@ -1103,6 +1147,7 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
       if (!used.includes(pi)) used.push(pi);
       for (const name of Object.keys(ENSEMBLE_VARS)) {
         for (const q of ['p10', 'p50', 'p90']) out[name][q].push(part.stats[name][q][i]);
+        src[name].push(part.stats[name].p50[i] !== null ? { pi, i } : null);
       }
     }
     if (out.times.length) coveredUntil = out.times[out.times.length - 1].getTime();
@@ -1113,15 +1158,20 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
   out.times.forEach((t, i) => {
     for (const name of Object.keys(ENSEMBLE_VARS)) {
       if (out[name].p50[i] !== null) continue;
-      for (const part of parts) {
+      for (let pi = 0; pi < parts.length; pi++) {
+        const part = parts[pi];
         const j = part.times.findIndex(pt => pt.getTime() === t.getTime());
         if (j >= 0 && part.stats[name].p50[j] !== null) {
           for (const q of ['p10', 'p50', 'p90']) out[name][q][i] = part.stats[name][q][j];
+          src[name][i] = { pi, i: j };
           break;
         }
       }
     }
   });
+
+  out.precipAcc = memberAccumulation(parts, src.precip, ENSEMBLE_VARS.precip);
+  out.snowAcc = memberAccumulation(parts, src.snow, ENSEMBLE_VARS.snow, OM_SNOW_MM_PER_CM);
 
   // Only mark a switch if a later part actually contributed steps
   out.transitionIndex = transitionIndex !== null && transitionIndex < out.times.length ? transitionIndex : null;
@@ -1393,9 +1443,9 @@ function processOpenMeteoTimeseries(json) {
   const times      = validIndices.map(i => allTimes[i]);
   const temp       = validIndices.map(i => h.temperature_2m[i]);
   const rain       = validIndices.map(i => h.precipitation[i] === null ? 0 : Math.max(0, h.precipitation[i]));
-  // Open-Meteo snowfall is in cm of snow depth; 1 cm ≈ 1 mm water equivalent
+  // Open-Meteo snowfall is in cm of fresh snow; the table shows mm water equivalent like C-LAEF
   const snowfall   = h.snowfall
-    ? validIndices.map(i => h.snowfall[i] === null ? 0 : Math.max(0, h.snowfall[i]))
+    ? validIndices.map(i => h.snowfall[i] === null ? 0 : Math.max(0, h.snowfall[i]) * OM_SNOW_MM_PER_CM)
     : null;
   const windSpeed  = validIndices.map(i => h.wind_speed_10m[i]);
   const windDir    = validIndices.map(i => h.wind_direction_10m[i]);
@@ -1923,6 +1973,8 @@ function renderEnsembleCharts(data) {
   container.appendChild(head);
 
   const toWind = arr => arr.map(windToUnit);
+  // Member ensembles carry percentiles of the members' totals; C-LAEF only has hourly percentiles to sum
+  const accOf = (exact, hourly) => exact || { p10: accumulate(hourly.p10), p50: accumulate(hourly.p50), p90: accumulate(hourly.p90) };
   const tr = { transitionIndex: data.transitionIndex ?? null, transitionLabel: data.transitionLabel };
   const grid = document.createElement('div');
   grid.className = 'fc-chart-grid';
@@ -1955,20 +2007,20 @@ function renderEnsembleCharts(data) {
   }));
   grid.appendChild(makeEnsembleChart({
     title: 'Accumulated precipitation', unit: 'mm', times: data.times, ...tr,
-    p10: accumulate(data.precip.p10), p50: accumulate(data.precip.p50), p90: accumulate(data.precip.p90),
+    ...accOf(data.precipAcc, data.precip),
     color: '#64b5f6', bandFill: 'rgba(100,181,246,0.4)',
     yMin0: true, yMinSpan: 2, fmt: v => `${v.toFixed(1)} mm`, tickFmt: v => v.toFixed(1),
   }));
   // Snow charts only when snow is forecast, like the snow row in the table
   if (data.snow && data.snow.p90.some(v => v !== null && v > 0.05)) {
     grid.appendChild(makeEnsembleChart({
-      title: 'Snowfall', unit: 'mm/h', times: data.times, ...data.snow, ...tr,
+      title: 'Snowfall, water equiv.', unit: 'mm/h', times: data.times, ...data.snow, ...tr,
       color: '#b3e5fc', bandFill: 'rgba(179,229,252,0.4)',
       yMin0: true, yMinSpan: 1, fmt: v => `${v.toFixed(1)} mm`, tickFmt: v => v.toFixed(1),
     }));
     grid.appendChild(makeEnsembleChart({
-      title: 'Accumulated snowfall', unit: 'mm', times: data.times, ...tr,
-      p10: accumulate(data.snow.p10), p50: accumulate(data.snow.p50), p90: accumulate(data.snow.p90),
+      title: 'Accumulated snowfall, water equiv.', unit: 'mm', times: data.times, ...tr,
+      ...accOf(data.snowAcc, data.snow),
       color: '#b3e5fc', bandFill: 'rgba(179,229,252,0.4)',
       yMin0: true, yMinSpan: 2, fmt: v => `${v.toFixed(1)} mm`, tickFmt: v => v.toFixed(1),
     }));
@@ -1977,15 +2029,18 @@ function renderEnsembleCharts(data) {
 
   const note = document.createElement('div');
   note.className = 'fc-hist-note';
-  const accNote = 'Accumulated precipitation and snowfall: the line sums the hourly median since the start of the chart, ' +
-    'the shaded band sums the hourly 10th and 90th percentiles. Only hourly percentiles are used, ' +
-    'so the band overstates the spread of the true accumulated total. ';
+  const snowNote = 'Snowfall is in mm water equivalent (roughly 1 cm of fresh snow per mm, more for powder). ';
   note.textContent = data.fromMembers
-    ? accNote + 'Percentiles are computed in the browser from the individual ensemble members (control included), ' +
+    ? 'Percentiles are computed in the browser from the individual ensemble members (control included), ' +
       'so with few members (ICON-CH1: 11) the 10th and 90th percentiles are interpolated between neighbouring members. ' +
-      'Snowfall is Open-Meteo\'s snowfall in cm, shown as mm like the forecast table (1 cm \u2248 1 mm). ' +
+      'Accumulated amounts are percentiles of each member\'s total since the start of the chart' +
+      (data.transitionIndex != null ? `; from ${data.transitionLabel} on, its member totals are added to the earlier model's percentiles. ` : '. ') +
+      snowNote + 'Open-Meteo gives snowfall in cm, computed as 0.7 \u00d7 the water equivalent; it is converted back. ' +
       'Data: Open-Meteo ensemble API.'
-    : accNote + 'Snowfall is in mm water equivalent. Wind speed percentiles are not published either: the median is the speed of the median wind components, ' +
+    : 'Accumulated precipitation and snowfall: only hourly percentiles are published, so the line sums the hourly median ' +
+      'and the shaded band sums the hourly 10th and 90th percentiles since the start of the chart. ' +
+      'The band therefore overstates the spread of the true accumulated total. ' + snowNote +
+      'Wind speed percentiles are not published either: the median is the speed of the median wind components, ' +
       'and the shaded range is approximated from the 10th–90th percentile wind components.';
   container.appendChild(note);
 }
