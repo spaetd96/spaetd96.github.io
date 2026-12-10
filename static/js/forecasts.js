@@ -167,6 +167,23 @@ const MS_TO_KT = 1.94384;
 // equivalent in mm; converting back makes it comparable with C-LAEF (mm w.e.)
 const OM_SNOW_MM_PER_CM = 10 / 7;
 
+/**
+ * Snow-to-liquid ratio for fresh snow at 2 m temperature `t` (°C): about 7:1
+ * for wet snow near 0 °C, 10:1 at −4 °C and 12:1 at −12 °C and colder. A rough
+ * estimate; wind-packed or very dry snow can differ a lot.
+ */
+function snowRatio(t) {
+  if (t === null || t === undefined || !isFinite(t)) return 10;
+  if (t >= 1) return 7;
+  if (t >= -4) return 7 + (1 - t) * 0.6;
+  return Math.min(12, 10 + (-4 - t) * 0.25);
+}
+
+/** Estimated fresh snow depth in cm from water equivalent in mm. */
+function snowCm(mmWe, t) {
+  return mmWe === null || mmWe === undefined ? null : mmWe * snowRatio(t) / 10;
+}
+
 const WIND_UNITS = {
   kmh: { label: 'km/h', factor: 3.6 },
   ms:  { label: 'm/s',  factor: 1 },
@@ -735,7 +752,16 @@ function setForecastLocationEl(lat, lng, data, label) {
   }
 
   const place = selectedLabel || placeNames.get(placeKey(lat, lng));
-  el.textContent = `${place ? place + ' · ' : ''}${coords} · ${label}`;
+  const elev = elevationValues.get(elevKey(lat, lng));
+  // Elevation before the coordinates so it survives the ellipsis on phones
+  el.textContent = `${place ? place + ' · ' : ''}${Number.isFinite(elev) ? `${elev} m · ` : ''}${coords} · ${label}`;
+  el.title += (el.title ? ' ' : '') + ELEVATION_NOTE;
+
+  if (!elevationValues.has(elevKey(lat, lng))) {
+    pointElevation(lat, lng).then(() => {
+      if (reqId === locationLabelReq) setForecastLocationEl(lat, lng, data, label);
+    });
+  }
 
   // Fill in the place name once known, unless a newer label was set meanwhile
   if (!place && !placeNames.has(placeKey(lat, lng))) {
@@ -743,6 +769,31 @@ function setForecastLocationEl(lat, lng, data, label) {
       if (name && reqId === locationLabelReq) setForecastLocationEl(lat, lng, data, label);
     });
   }
+}
+
+// ── Point elevation ──────────────────────────────────────────────────────────
+
+const ELEVATION_NOTE = 'The elevation is the terrain height at this point (Copernicus 90 m DEM). ' +
+  'IFS and ICON-CH forecasts are adjusted to it; C-LAEF and the other 1 km GeoSphere grids use their own, ' +
+  'smoother terrain, which is lower than peaks and higher than narrow valleys.';
+const elevationValues = new Map();   // key → metres (or null when unknown)
+const elevationRequests = new Map();
+
+function elevKey(lat, lng) {
+  return `${lat.toFixed(4)},${lng.toFixed(4)}`;
+}
+
+/** Terrain height in metres via the Open-Meteo elevation API. Never rejects. */
+function pointElevation(lat, lng) {
+  const key = elevKey(lat, lng);
+  if (!elevationRequests.has(key)) {
+    const url = `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}`;
+    elevationRequests.set(key, fetchJSON(url)
+      .then(json => (Number.isFinite(json.elevation?.[0]) ? Math.round(json.elevation[0]) : null))
+      .catch(() => null)
+      .then(m => { elevationValues.set(key, m); return m; }));
+  }
+  return elevationRequests.get(key);
 }
 
 // ── Reverse geocoding ────────────────────────────────────────────────────────
@@ -1047,16 +1098,23 @@ function percentile(sorted, p) {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
-/** Hourly series of one variable for the control and all members. */
-function memberSeries(hourly, variable) {
-  return Object.keys(hourly)
-    .filter(k => k === variable || k.startsWith(`${variable}_member`))
-    .map(k => hourly[k]);
+/**
+ * Hourly series of one ENSEMBLE_VARS entry for the control and all members.
+ * Snow becomes estimated cm of fresh snow, using each member's own temperature.
+ */
+function memberSeries(hourly, name) {
+  const variable = ENSEMBLE_VARS[name];
+  const keys = Object.keys(hourly).filter(k => k === variable || k.startsWith(`${variable}_member`));
+  if (name !== 'snow') return keys.map(k => hourly[k]);
+  return keys.map(k => {
+    const temps = hourly[k.replace(variable, ENSEMBLE_VARS.temp)] || [];
+    return hourly[k].map((v, i) => (v === null || v === undefined ? null : snowCm(v * OM_SNOW_MM_PER_CM, temps[i])));
+  });
 }
 
 /** Per-hour 10th/50th/90th percentile of one variable across the control and all members. */
-function memberPercentiles(hourly, variable, scale = 1) {
-  const series = memberSeries(hourly, variable);
+function memberPercentiles(hourly, name) {
+  const series = memberSeries(hourly, name);
   const out = { p10: [], p50: [], p90: [] };
   for (let i = 0; i < hourly.time.length; i++) {
     const vals = series.map(s => s[i]);
@@ -1066,9 +1124,9 @@ function memberPercentiles(hourly, variable, scale = 1) {
       continue;
     }
     vals.sort((a, b) => a - b);
-    out.p10.push(percentile(vals, 0.1) * scale);
-    out.p50.push(percentile(vals, 0.5) * scale);
-    out.p90.push(percentile(vals, 0.9) * scale);
+    out.p10.push(percentile(vals, 0.1));
+    out.p50.push(percentile(vals, 0.5));
+    out.p90.push(percentile(vals, 0.9));
   }
   return out;
 }
@@ -1080,7 +1138,7 @@ function memberPercentiles(hourly, variable, scale = 1) {
  * takes over (ICON-CH1 → CH2), its member totals continue from the previous
  * part's percentiles, because members of different models don't correspond.
  */
-function memberAccumulation(parts, src, variable, scale = 1) {
+function memberAccumulation(parts, src, name) {
   const out = { p10: [], p50: [], p90: [] };
   const qs = { p10: 0.1, p50: 0.5, p90: 0.9 };
   const last = q => (out[q].length ? out[q][out[q].length - 1] : 0);
@@ -1094,10 +1152,10 @@ function memberAccumulation(parts, src, variable, scale = 1) {
     if (s.pi !== curPart) {
       if (curPart >= 0) for (const q in qs) base[q] = last(q);
       curPart = s.pi;
-      members = memberSeries(parts[s.pi].hourly, variable);
+      members = memberSeries(parts[s.pi].hourly, name);
       sums = members.map(() => 0);
     }
-    members.forEach((m, j) => { sums[j] += Math.max(0, m[s.i]) * scale; });
+    members.forEach((m, j) => { sums[j] += Math.max(0, m[s.i]); });
     const sorted = [...sums].sort((a, b) => a - b);
     for (const q in qs) out[q].push(base[q] + percentile(sorted, qs[q]));
   }
@@ -1120,9 +1178,7 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
   const parts = jsons.map(json => {
     const h = json.hourly;
     const stats = {};
-    for (const [name, variable] of Object.entries(ENSEMBLE_VARS)) {
-      stats[name] = memberPercentiles(h, variable, name === 'snow' ? OM_SNOW_MM_PER_CM : 1);
-    }
+    for (const name of Object.keys(ENSEMBLE_VARS)) stats[name] = memberPercentiles(h, name);
     return { times: h.time.map(t => new Date(t + 'Z')), stats, hourly: h };
   });
 
@@ -1170,8 +1226,8 @@ async function fetchMemberEnsemble(lat, lng, cfg) {
     }
   });
 
-  out.precipAcc = memberAccumulation(parts, src.precip, ENSEMBLE_VARS.precip);
-  out.snowAcc = memberAccumulation(parts, src.snow, ENSEMBLE_VARS.snow, OM_SNOW_MM_PER_CM);
+  out.precipAcc = memberAccumulation(parts, src.precip, 'precip');
+  out.snowAcc = memberAccumulation(parts, src.snow, 'snow');
 
   // Only mark a switch if a later part actually contributed steps
   out.transitionIndex = transitionIndex !== null && transitionIndex < out.times.length ? transitionIndex : null;
@@ -1443,7 +1499,7 @@ function processOpenMeteoTimeseries(json) {
   const times      = validIndices.map(i => allTimes[i]);
   const temp       = validIndices.map(i => h.temperature_2m[i]);
   const rain       = validIndices.map(i => h.precipitation[i] === null ? 0 : Math.max(0, h.precipitation[i]));
-  // Open-Meteo snowfall is in cm of fresh snow; the table shows mm water equivalent like C-LAEF
+  // Open-Meteo snowfall is in cm of fresh snow at a fixed ratio; keep mm water equivalent like C-LAEF
   const snowfall   = h.snowfall
     ? validIndices.map(i => h.snowfall[i] === null ? 0 : Math.max(0, h.snowfall[i]) * OM_SNOW_MM_PER_CM)
     : null;
@@ -1833,12 +1889,13 @@ function renderForecastTableInto(table, data) {
     snowRow.className = 'fc-row-snow';
     const snowLabel = document.createElement('td');
     snowLabel.className = 'fc-label';
-    snowLabel.innerHTML = 'Snow&nbsp;mm';
+    snowLabel.innerHTML = 'Snow&nbsp;cm';
+    snowLabel.title = 'Estimated fresh snow from the water equivalent and temperature (about 7 cm per 10 mm near 0 °C, up to 12 cm when cold)';
     snowRow.appendChild(snowLabel);
     for (let i = 0; i < n; i++) {
       const td = document.createElement('td');
       td.className = 'fc-snow-cell';
-      const val = snowfall[i];
+      const val = snowfall[i] === null ? null : snowCm(snowfall[i], temp[i]);
       if (val !== null && isFinite(val) && val > 0.05) {
         td.textContent = val < 10 ? val.toFixed(1) : Math.round(val);
         const intensity = Math.min(1, val / 10);
@@ -1916,6 +1973,11 @@ function processEnsembleTimeseries(json) {
   const p = json.features[0].properties.parameters;
   const col = key => (p[key] ? p[key].data : []);
   const triple = name => ({ p10: col(`${name}_p10`), p50: col(`${name}_p50`), p90: col(`${name}_p90`) });
+  // Only percentiles are published, so snow is converted with the median temperature
+  const t50 = col('2t_p50');
+  const sf = triple('sf');
+  const snow = {};
+  for (const q of ['p10', 'p50', 'p90']) snow[q] = sf[q].map((v, i) => snowCm(v === null ? null : Math.max(0, v), t50[i]));
   return {
     isEnsemble: true,
     label:   'C-LAEF AlpeAdria ensemble',
@@ -1923,7 +1985,7 @@ function processEnsembleTimeseries(json) {
     refTime: json.reference_time ? new Date(json.reference_time) : null,
     temp:    triple('2t'),
     precip:  triple('tp'),
-    snow:    triple('sf'),
+    snow,
     gust:    triple('10fg'),
     cloud:   triple('tcc'),
     wind:    windSpeedRange(triple('10u'), triple('10v')),
@@ -2014,28 +2076,31 @@ function renderEnsembleCharts(data) {
   // Snow charts only when snow is forecast, like the snow row in the table
   if (data.snow && data.snow.p90.some(v => v !== null && v > 0.05)) {
     grid.appendChild(makeEnsembleChart({
-      title: 'Snowfall, water equiv.', unit: 'mm/h', times: data.times, ...data.snow, ...tr,
+      title: 'Snowfall', unit: 'cm/h', times: data.times, ...data.snow, ...tr,
       color: '#b3e5fc', bandFill: 'rgba(179,229,252,0.4)',
-      yMin0: true, yMinSpan: 1, fmt: v => `${v.toFixed(1)} mm`, tickFmt: v => v.toFixed(1),
+      yMin0: true, yMinSpan: 1, fmt: v => `${v.toFixed(1)} cm`, tickFmt: v => v.toFixed(1),
     }));
     grid.appendChild(makeEnsembleChart({
-      title: 'Accumulated snowfall, water equiv.', unit: 'mm', times: data.times, ...tr,
+      title: 'Accumulated fresh snow', unit: 'cm', times: data.times, ...tr,
       ...accOf(data.snowAcc, data.snow),
       color: '#b3e5fc', bandFill: 'rgba(179,229,252,0.4)',
-      yMin0: true, yMinSpan: 2, fmt: v => `${v.toFixed(1)} mm`, tickFmt: v => v.toFixed(1),
+      yMin0: true, yMinSpan: 2, fmt: v => `${v < 10 ? v.toFixed(1) : Math.round(v)} cm`, tickFmt: v => (v < 10 ? v.toFixed(1) : Math.round(v)),
     }));
   }
   container.appendChild(grid);
 
   const note = document.createElement('div');
   note.className = 'fc-hist-note';
-  const snowNote = 'Snowfall is in mm water equivalent (roughly 1 cm of fresh snow per mm, more for powder). ';
+  const snowNote = 'Snowfall is an estimate of fresh snow in cm: the models give water equivalent, converted with a ratio ' +
+    'that depends on temperature (about 7 cm per 10 mm near 0 \u00b0C, 10 cm at \u22124 \u00b0C, 12 cm at \u221212 \u00b0C and colder)' +
+    (data.fromMembers ? ', using each member\'s own temperature' : ', using the median temperature') + '. ' +
+    'The accumulated fresh snow is more than the rise in snow depth, because snow settles. ';
   note.textContent = data.fromMembers
     ? 'Percentiles are computed in the browser from the individual ensemble members (control included), ' +
       'so with few members (ICON-CH1: 11) the 10th and 90th percentiles are interpolated between neighbouring members. ' +
       'Accumulated amounts are percentiles of each member\'s total since the start of the chart' +
       (data.transitionIndex != null ? `; from ${data.transitionLabel} on, its member totals are added to the earlier model's percentiles. ` : '. ') +
-      snowNote + 'Open-Meteo gives snowfall in cm, computed as 0.7 \u00d7 the water equivalent; it is converted back. ' +
+      snowNote + 'Open-Meteo\'s own snowfall (cm at a fixed 0.7 cm per mm) is first converted back to water equivalent. ' +
       'Data: Open-Meteo ensemble API.'
     : 'Accumulated precipitation and snowfall: only hourly percentiles are published, so the line sums the hourly median ' +
       'and the shaded band sums the hourly 10th and 90th percentiles since the start of the chart. ' +
