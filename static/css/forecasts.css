@@ -439,7 +439,8 @@ html, body {
   max-height: min(55vh, var(--fc-panel-limit, 100vh));
 }
 
-#fc-forecast-panel.fc-panel-ensemble {
+#fc-forecast-panel.fc-panel-ensemble,
+#fc-forecast-panel.fc-panel-history {
   max-height: min(80vh, var(--fc-panel-limit, 100vh));
 }
 
@@ -792,6 +793,7 @@ html, body {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   #fc-forecast-panel.fc-panel-ensemble,
+  #fc-forecast-panel.fc-panel-history,
   #fc-forecast-panel.fc-panel-compare {
     max-height: min(85vh, var(--fc-panel-limit, 100vh));
   }

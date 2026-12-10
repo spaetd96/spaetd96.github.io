@@ -629,7 +629,7 @@ function resetPanelContent() {
   document.getElementById('fc-station-data').classList.add('hidden');
   document.getElementById('fc-nearest-station').classList.add('hidden');
   const panel = document.getElementById('fc-forecast-panel');
-  panel.classList.remove('fc-panel-ensemble', 'fc-panel-compare', 'fc-panel-past');
+  panel.classList.remove('fc-panel-ensemble', 'fc-panel-history', 'fc-panel-compare', 'fc-panel-past');
 }
 
 function reRenderCurrent() {
@@ -3160,6 +3160,7 @@ function setHistButton(state) {
 
 function hideStationHistory() {
   document.getElementById('fc-hist-charts-placeholder').innerHTML = '';
+  document.getElementById('fc-forecast-panel').classList.remove('fc-panel-history');
   setHistButton('closed');
 }
 
@@ -3174,6 +3175,7 @@ async function showStationHistory(station) {
     histData.stationId = station.id;
     lastHistData = histData;
   }
+  document.getElementById('fc-forecast-panel').classList.add('fc-panel-history');
   renderStationHistoryCharts(histData);
   setHistButton('open');
 }
