@@ -236,6 +236,8 @@ let ensembleWanted = false;  // user opened the ensemble; keep it open for new l
 let ensembleCache = null;    // { key, data } for the last fetched point
 let ensembleReq = 0;         // invalidates in-flight ensemble requests
 let histWanted = false;      // same for the station 48 h history
+let panelHoldReq = 0;        // invalidates older panel height holds
+let ensembleScrollOffset = null;  // scroll position within the ensemble to restore after a reload
 
 // ── Init ─────────────────────────────────────────────────────────────────────
 
@@ -296,6 +298,12 @@ function initControls() {
   const chips = document.getElementById('fc-subchips');
   chips.addEventListener('scroll', updateChipFade, { passive: true });
   window.addEventListener('resize', updateChipFade);
+  window.addEventListener('resize', updatePanelLimit);
+  if ('ResizeObserver' in window) {
+    const ro = new ResizeObserver(updatePanelLimit);
+    ro.observe(document.getElementById('forecasts-page'));
+    ro.observe(chips);
+  }
 
   document.querySelectorAll('.fc-tab').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -318,6 +326,7 @@ function initControls() {
     }
     selectedLatLng = null;
     selectedLabel = null;
+    releasePanel(panelHoldReq);
     writeHash();
     document.getElementById('fc-click-hint').classList.remove('hidden');
   });
@@ -359,9 +368,22 @@ function initControls() {
       hideEnsemble();
     } else {
       const ll = pinMarker.getLatLng();
-      showEnsemble(ll.lat, ll.lng);
+      showEnsemble(ll.lat, ll.lng).then(revealEnsemble);
     }
   });
+}
+
+/**
+ * Keep the panel below the tabs and model chips, so the model can still be
+ * switched while a tall view (ensemble, compare) is open. The CSS caps the
+ * panel's max-height with --fc-panel-limit.
+ */
+function updatePanelLimit() {
+  const page = document.getElementById('forecasts-page');
+  const chips = document.getElementById('fc-subchips');
+  const anchor = chips.classList.contains('hidden') ? document.getElementById('fc-tabs-row') : chips;
+  const top = anchor.getBoundingClientRect().bottom - page.getBoundingClientRect().top;
+  page.style.setProperty('--fc-panel-limit', `${Math.max(120, Math.round(page.clientHeight - top - 8))}px`);
 }
 
 // ── Model tabs ───────────────────────────────────────────────────────────────
@@ -406,6 +428,7 @@ function renderModelTabs() {
     chips.scrollLeft = active.offsetLeft + active.offsetWidth - chips.clientWidth;
   }
   updateChipFade();
+  updatePanelLimit();
 }
 
 /** Fade the chip strip's right edge while chips are hidden past it. */
@@ -463,6 +486,7 @@ function applyModelSelectionState() {
   if (selectedLatLng) {
     placePin(selectedLatLng.lat, selectedLatLng.lng);
     hint.classList.add('hidden');
+    expandPanel();
     fetchAndShowForecast(selectedLatLng.lat, selectedLatLng.lng);
   }
 }
@@ -756,6 +780,8 @@ async function fetchAndShowForecast(lat, lng) {
   const compareScroll  = document.getElementById('fc-compare-scroll');
   const stationDataEl  = document.getElementById('fc-station-data');
 
+  const hold = holdPanel();
+  let ensemble = null;
   panel.classList.remove('hidden');
   loading.classList.remove('hidden');
   resetPanelContent();
@@ -803,7 +829,7 @@ async function fetchAndShowForecast(lat, lng) {
       renderForecastTable(lastForecastData);
       loading.classList.add('hidden');
       addClimateContext(lat, lng, lastForecastData);
-      offerEnsemble(lat, lng);
+      ensemble = offerEnsemble(lat, lng);
       return;
     }
 
@@ -849,7 +875,7 @@ async function fetchAndShowForecast(lat, lng) {
     // Climate context makes little sense for the 3 h nowcast
     if (!m.isEnsemble && currentModel !== 'inca') addClimateContext(lat, lng, lastForecastData);
 
-    offerEnsemble(lat, lng);
+    ensemble = offerEnsemble(lat, lng);
 
     if (currentModel === 'inca') {
       fetchAndShowNearestStation(lat, lng);
@@ -865,7 +891,53 @@ async function fetchAndShowForecast(lat, lng) {
     } else {
       loadingSpan.textContent = `⚠️ Error loading ${m.label} forecast data. The data source may be temporarily unavailable or the location may be outside the model domain.`;
     }
+  } finally {
+    Promise.resolve(ensemble).finally(() => releasePanel(hold));
   }
+}
+
+// ── Panel continuity across reloads ──────────────────────────────────────────
+
+/** Top of `el` within the scrollable panel body's content. */
+function offsetInBody(el) {
+  const body = document.getElementById('fc-panel-body');
+  return el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+}
+
+/**
+ * Before a model switch or new location: keep the panel at its current height
+ * until the new content (and a reopened ensemble) is in, instead of shrinking
+ * to the loading line and growing back, and remember if the user was reading
+ * the ensemble so the view returns there. Returns an id for releasePanel.
+ */
+function holdPanel() {
+  const panel = document.getElementById('fc-forecast-panel');
+  const body = document.getElementById('fc-panel-body');
+  const ens = document.getElementById('fc-ensemble-scroll');
+  const shown = !panel.classList.contains('hidden') && !panel.classList.contains('fc-panel-collapsed');
+  panel.style.minHeight = shown ? `${panel.offsetHeight}px` : '';
+  ensembleScrollOffset = null;
+  if (shown && !ens.classList.contains('hidden')) {
+    const offset = body.scrollTop - offsetInBody(ens);
+    if (offset > -body.clientHeight / 2) ensembleScrollOffset = offset;
+  }
+  return ++panelHoldReq;
+}
+
+function releasePanel(id) {
+  if (id !== panelHoldReq) return;
+  document.getElementById('fc-forecast-panel').style.minHeight = '';
+  ensembleScrollOffset = null;
+}
+
+/** After the user opens the ensemble, scroll to it if it starts low in the panel. */
+function revealEnsemble() {
+  const body = document.getElementById('fc-panel-body');
+  const ens = document.getElementById('fc-ensemble-scroll');
+  if (ens.classList.contains('hidden')) return;
+  const wrap = document.getElementById('fc-ensemble-btn-wrap');
+  if (offsetInBody(ens) - body.scrollTop < body.clientHeight * 0.6) return;
+  body.scrollTo({ top: offsetInBody(wrap), behavior: 'smooth' });
 }
 
 // ── Fetch + show ensemble (button-triggered) ────────────────
@@ -920,14 +992,22 @@ async function showEnsemble(lat, lng) {
   document.getElementById('fc-ensemble-scroll').classList.remove('hidden');
   renderEnsembleCharts(data);
   updateEnsembleButton('open');
+  if (ensembleScrollOffset !== null) {
+    const body = document.getElementById('fc-panel-body');
+    body.scrollTop = offsetInBody(document.getElementById('fc-ensemble-scroll')) + ensembleScrollOffset;
+    ensembleScrollOffset = null;
+  }
 }
 
-/** Offer the ensemble button for models that have one, and reopen it if the user had it open. */
+/**
+ * Offer the ensemble button for models that have one, and reopen it if the
+ * user had it open. Returns the pending showEnsemble promise, if any.
+ */
 function offerEnsemble(lat, lng) {
-  if (currentModel !== 'claef' && !MEMBER_ENSEMBLES[currentModel]) return;
+  if (currentModel !== 'claef' && !MEMBER_ENSEMBLES[currentModel]) return null;
   document.getElementById('fc-ensemble-btn-wrap').classList.remove('hidden');
   updateEnsembleButton('closed');
-  if (ensembleWanted) showEnsemble(lat, lng);
+  return ensembleWanted ? showEnsemble(lat, lng) : null;
 }
 
 // ── Model run times (Open-Meteo) ─────────────────────────────────────────────
@@ -2173,13 +2253,25 @@ function initSearch() {
     if (!e.target.closest('#fc-search-box')) results.classList.add('hidden');
   });
 
-  input.addEventListener('keydown', (e) => {
+  input.addEventListener('keydown', async (e) => {
     if (e.key === 'Escape') { input.blur(); results.classList.add('hidden'); }
+    if (e.key !== 'Enter') return;
+    // Enter picks the first result, searching right away if the debounce hasn't fired yet
+    const q = input.value.trim();
+    if (q.length < 2) return;
+    e.preventDefault();
+    if (results.classList.contains('hidden') || results.dataset.query !== q) {
+      clearTimeout(searchTimeout);
+      await searchLocation(q);
+    }
+    const first = results.querySelector('.fc-search-item:not(.fc-search-empty)');
+    if (first && input.value.trim() === q) first.click();
   });
 }
 
 async function searchLocation(query) {
   const results = document.getElementById('fc-search-results');
+  results.dataset.query = query;
   try {
     const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=5&viewbox=9,46,17,49&bounded=0&accept-language=en`;
     const data = await fetchJSON(url);

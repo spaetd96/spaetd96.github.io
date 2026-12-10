@@ -434,15 +434,17 @@ html, body {
   display: flex;
   flex-direction: column;
   backdrop-filter: blur(6px);
-  max-height: 55vh;
+  /* --fc-panel-limit (set by updatePanelLimit) keeps the panel below the
+     tabs and model chips, so models can be switched while it is open */
+  max-height: min(55vh, var(--fc-panel-limit, 100vh));
 }
 
 #fc-forecast-panel.fc-panel-ensemble {
-  max-height: 80vh;
+  max-height: min(80vh, var(--fc-panel-limit, 100vh));
 }
 
 #fc-forecast-panel.fc-panel-compare {
-  max-height: 75vh;
+  max-height: min(75vh, var(--fc-panel-limit, 100vh));
 }
 
 #fc-forecast-header {
@@ -735,6 +737,7 @@ html, body {
     right: 8px;
     max-width: none;
     padding: 6px;
+    z-index: 1001; /* the opened details overlap the panel's top */
   }
   #fc-info-title { display: none; }
   #fc-info-toggle { display: block; }
@@ -784,15 +787,13 @@ html, body {
     max-width: 80vw;
   }
   #fc-forecast-panel {
-    max-height: 65vh;
+    max-height: min(65vh, var(--fc-panel-limit, 100vh));
     /* Keep the content clear of the home indicator */
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
-  #fc-forecast-panel.fc-panel-ensemble {
-    max-height: 85vh;
-  }
+  #fc-forecast-panel.fc-panel-ensemble,
   #fc-forecast-panel.fc-panel-compare {
-    max-height: 85vh;
+    max-height: min(85vh, var(--fc-panel-limit, 100vh));
   }
   #fc-forecast-header {
     padding: 2px 6px 4px 12px;
@@ -952,7 +953,7 @@ html, body {
 }
 
 #fc-forecast-panel.fc-panel-past {
-  max-height: 70vh;
+  max-height: min(70vh, var(--fc-panel-limit, 100vh));
 }
 /* Wind unit and time zone don't apply to daily observations */
 .fc-panel-past #fc-unit-toggle,
